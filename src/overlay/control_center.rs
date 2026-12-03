@@ -1,14 +1,20 @@
 mod art;
 mod cava;
+mod devices;
 mod fader;
 mod media;
 mod player;
 mod visualizer;
 pub mod wave;
 
-use amane::{Audio, Center, Padding, Rectangle, Row, Service, children};
+use amane::{
+    Audio, Button, Center, Column, Padding, Pointer, Rectangle, Row, Service, Text, Weight, Widget,
+    children,
+};
 
 use super::{Overlay, PanelView, Region};
+use crate::audio::Direction;
+use crate::fonts;
 use crate::liquid::{self, Blob};
 use crate::theme::Theme;
 
@@ -40,6 +46,7 @@ const GAP: f32 = 14.0;
 
 const FADERS_WIDTH: f32 = 120.0;
 const CARD_RADIUS: f32 = 20.0;
+const DEVICE_BUTTON_HEIGHT: f32 = 30.0;
 
 const VOLUME_ICON: &str = "󰕾";
 const MICROPHONE_ICON: &str = "󰍬";
@@ -83,13 +90,34 @@ pub fn view(overlay: &Overlay, theme: &Theme, screen: Region) -> Option<PanelVie
 }
 
 fn content(overlay: &Overlay, theme: &Theme, width: f32) -> Rectangle {
-    let card_width = width - PADDING.left - PADDING.right - FADERS_WIDTH - GAP;
+    let card_width = (width - PADDING.left - PADDING.right - FADERS_WIDTH - GAP).max(0.0);
+    let output_limit = Direction::Output.limit();
+    let input_limit = Direction::Input.limit();
+    let state = Audio::read();
+    let sliders = faders(
+        &state,
+        theme,
+        output_limit,
+        input_limit,
+        overlay.audio_devices,
+    );
+    let audio_devices = overlay.audio_devices.then(|| {
+        devices::view(
+            &state,
+            theme,
+            card_width,
+            INNER_HEIGHT,
+            output_limit,
+            input_limit,
+        )
+    });
+    drop(state);
 
-    let row = Row::new(children![
-        faders(theme),
-        media::view(overlay, theme, card_width, INNER_HEIGHT)
-    ])
-    .gap(GAP);
+    let card: Box<dyn Widget> = match audio_devices {
+        Some(devices) => Box::new(devices),
+        None => Box::new(media::view(overlay, theme, card_width, INNER_HEIGHT)),
+    };
+    let row = Row::new(vec![Box::new(sliders), card]).gap(GAP);
 
     Rectangle::new()
         .width(width)
@@ -99,30 +127,64 @@ fn content(overlay: &Overlay, theme: &Theme, width: f32) -> Rectangle {
         .child(row)
 }
 
-fn faders(theme: &Theme) -> Rectangle {
-    let audio = Audio::read();
-
+fn faders(
+    state: &Audio,
+    theme: &Theme,
+    output_limit: u8,
+    input_limit: u8,
+    devices_open: bool,
+) -> Rectangle {
     let volume = fader::Fader {
         icon: VOLUME_ICON,
-        level: audio.volume(),
-        muted: audio.muted(),
-        set: Audio::set_volume,
+        level: state.volume(),
+        limit: output_limit,
+        muted: state.muted(),
+        set: |volume| Direction::Output.set_volume(volume),
         toggle_mute: Audio::toggle_mute,
     };
 
     let microphone = fader::Fader {
         icon: MICROPHONE_ICON,
-        level: audio.microphone_volume(),
-        muted: audio.microphone_muted(),
-        set: Audio::set_microphone_volume,
+        level: state.microphone_volume(),
+        limit: input_limit,
+        muted: state.microphone_muted(),
+        set: |volume| Direction::Input.set_volume(volume),
         toggle_mute: Audio::toggle_microphone_mute,
     };
 
+    let height = INNER_HEIGHT - 18.0 - DEVICE_BUTTON_HEIGHT;
     let row = Row::new(children![
-        fader::view(volume, theme, INNER_HEIGHT - 12.0),
-        fader::view(microphone, theme, INNER_HEIGHT - 12.0),
+        fader::view(volume, theme, height),
+        fader::view(microphone, theme, height)
     ])
     .gap(4.0);
+    let device_button = Rectangle::new()
+        .width(FADERS_WIDTH - 16.0)
+        .height(DEVICE_BUTTON_HEIGHT)
+        .radius(10.0)
+        .fill(theme.selected_surface)
+        .align_child(Center, Center)
+        .cursor(Pointer)
+        .on_click(|button| {
+            if button == Button::Left {
+                let mut overlay = Overlay::write();
+                overlay.audio_devices = !overlay.audio_devices;
+            }
+        })
+        .child(
+            Text::new(if devices_open {
+                "Back to media"
+            } else {
+                "Audio devices"
+            })
+            .size(12.0)
+            .font(fonts::BODY)
+            .weight(Weight::SemiBold)
+            .color(theme.text),
+        );
+    let column = Column::new(children![row, device_button])
+        .gap(6.0)
+        .align(Center);
 
     Rectangle::new()
         .width(FADERS_WIDTH)
@@ -130,7 +192,7 @@ fn faders(theme: &Theme) -> Rectangle {
         .radius(CARD_RADIUS)
         .fill(theme.surface)
         .align_child(Center, Center)
-        .child(row)
+        .child(column)
 }
 
 // "toggle", "show" or "hide"

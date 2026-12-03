@@ -113,7 +113,7 @@ To make the IPC and Mango binding examples available in `PATH`:
 install -Dm755 target/release/kajitsu ~/.local/bin/kajitsu
 ```
 
-The tracked manifest uses `amane = { path = "../amane" }`, so changes in the local library are used on the next build. The tested revision is [1b07d1f](https://github.com/Sachin-Bhat/amane/commit/1b07d1f04b4782e9583e60b158ebe22900ef53cb) on [kajitsu-mango-local](https://github.com/Sachin-Bhat/amane/tree/kajitsu-mango-local). It includes the owned-image helpers required by the native tray, desktop lifecycle fixes, and Mango support originating from [add-mango-workspace-support](https://github.com/Sachin-Bhat/amane/tree/add-mango-workspace-support). Cargo.lock locks external dependencies; local amane changes are deliberately not pinned. See [validation](docs/mango-validation.md) for the tested revision and remaining desktop checks.
+The tracked manifest uses `amane = { path = "../amane" }`. Use the [`kajitsu-compat` branch](https://github.com/Sachin-Bhat/amane/tree/kajitsu-compat) in the sibling checkout. The tested revision is [552e166](https://github.com/Sachin-Bhat/amane/commit/552e166) and includes owned tray images, Mango workspace recovery and global-client occupancy, terminal app metadata, and desktop lifecycle fixes. Cargo.lock locks external dependencies, while local amane changes are used on the next build. See [validation](docs/mango-validation.md) for the remaining desktop checks.
 
 Use native Cargo commands here. The amane CLI's compile/dev workflow generates a different manifest and embedded library snapshot. No amane CLI is required to launch Kajitsu or send IPC.
 

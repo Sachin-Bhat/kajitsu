@@ -543,7 +543,7 @@ pub(crate) fn reconcile(live: &[ItemKey], outputs: &[String], enabled: bool) {
 mod tests {
     use super::*;
     use crate::tray::menu::{decode_layout, tests::node};
-    use zbus::zvariant::OwnedValue;
+    use zbus::OwnedVariant;
 
     fn key(owner: &str) -> ItemKey {
         ItemKey {
@@ -587,7 +587,9 @@ mod tests {
         );
         assert_eq!(ui.menu().unwrap().selected, Some(2));
         let mut disabled = node(2, "Two", vec![]);
-        disabled.1.insert("enabled".into(), OwnedValue::from(false));
+        disabled
+            .1
+            .insert("enabled".into(), OwnedVariant::from(false));
         ui.accept_layout(
             request,
             0,
@@ -653,7 +655,9 @@ mod tests {
         let mut ui = TrayUi::default();
         let request = ui.begin_menu(key(":1.1"), anchor(), "/Menu".into());
         let mut disabled = node(2, "disabled", vec![]);
-        disabled.1.insert("enabled".into(), OwnedValue::from(false));
+        disabled
+            .1
+            .insert("enabled".into(), OwnedVariant::from(false));
         ui.accept_layout(
             request,
             0,
@@ -718,7 +722,7 @@ mod tests {
             ui.menu_mut().unwrap().path.push(1);
             ui.menu_mut().unwrap().selected = Some(2);
             let mut branch = node(1, "Parent", vec![node(2, "Child", vec![])]);
-            branch.1.insert(property.into(), OwnedValue::from(false));
+            branch.1.insert(property.into(), OwnedVariant::from(false));
             assert!(ui.accept_layout(
                 request,
                 0,
@@ -735,7 +739,7 @@ mod tests {
 
     #[test]
     fn moved_row_is_not_retained_under_its_cached_parent() {
-        use zbus::zvariant::Str;
+        use zbus::Str;
         let mut ui = TrayUi::default();
         let request = ui.begin_menu(key(":1.1"), anchor(), "/Menu".into());
         assert!(
@@ -762,7 +766,7 @@ mod tests {
         let mut lazy = node(1, "Parent", vec![]);
         lazy.1.insert(
             "children-display".into(),
-            OwnedValue::from(Str::from("submenu")),
+            OwnedVariant::from(Str::from("submenu")),
         );
         assert!(ui.accept_layout(
             request,

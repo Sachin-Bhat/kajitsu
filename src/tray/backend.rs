@@ -1,13 +1,17 @@
 use amane::Service;
+use futures_lite::StreamExt;
 use std::collections::{HashMap, HashSet};
+use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, PoisonError, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use zbus::blocking::{Connection, MessageIterator, Proxy, connection::Builder};
 use zbus::fdo::RequestNameFlags;
-use zbus::{MatchRule, Message, message::Type};
+use zbus::{
+    Connection, MatchRule, Message, MessageStream, ObjectPath, Proxy, block_on,
+    connection::Builder, message::Type,
+};
 
 use super::model::ItemKey;
 use super::registry::Registry;
@@ -112,29 +116,32 @@ pub(crate) fn live_keys() -> Vec<ItemKey> {
     lock(&STATE.registry).keys()
 }
 
-fn open(address: Option<&str>, state: Arc<State>) -> zbus::Result<Connection> {
+async fn open(address: Option<&str>, state: Arc<State>) -> zbus::Result<Connection> {
     let builder = match address {
-        Some(address) => Builder::address(address)?,
-        None => Builder::session()?,
+        Some(address) => Builder::address(address),
+        None => Builder::session(),
     };
     builder
         .method_timeout(Duration::from_secs(3))
-        .serve_at(WATCHER_PATH, WatcherKde(state.clone()))?
-        .serve_at(WATCHER_PATH, WatcherFreedesktop(state))?
+        .serve_at(WATCHER_PATH, WatcherKde(state.clone()))
+        .serve_at(WATCHER_PATH, WatcherFreedesktop(state))
         .build()
+        .await
 }
 
-fn owner_of(connection: &Connection, name: &str) -> zbus::Result<String> {
+async fn owner_of(connection: &Connection, name: &str) -> zbus::Result<String> {
     Proxy::new(
         connection,
         "org.freedesktop.DBus",
         "/org/freedesktop/DBus",
         "org.freedesktop.DBus",
-    )?
+    )
+    .await?
     .call("GetNameOwner", &(name,))
+    .await
 }
 
-fn registration(connection: &Connection, id: &str) -> zbus::Result<(String, String)> {
+async fn registration(connection: &Connection, id: &str) -> zbus::Result<(String, String)> {
     let split = id.find('/').unwrap_or(id.len());
     let name = &id[..split];
     let path = if split == id.len() {
@@ -142,24 +149,28 @@ fn registration(connection: &Connection, id: &str) -> zbus::Result<(String, Stri
     } else {
         &id[split..]
     };
-    zbus::zvariant::ObjectPath::try_from(path)?;
-    Ok((owner_of(connection, name)?, path.into()))
+    ObjectPath::try_from(path)?;
+    Ok((owner_of(connection, name).await?, path.into()))
 }
 
-fn setup_watchers(
+async fn setup_watchers(
     connection: &Connection,
     state: &Arc<State>,
     known: &mut HashMap<&'static str, String>,
 ) -> zbus::Result<()> {
     let host = format!("org.kde.StatusNotifierHost-kajitsu-{}", std::process::id());
-    let _ = connection.request_name_with_flags(host.as_str(), RequestNameFlags::DoNotQueue.into());
+    let _ = connection
+        .request_name_with_flags(host.as_str(), RequestNameFlags::DO_NOT_QUEUE)
+        .await;
     let own = connection
         .unique_name()
         .map(ToString::to_string)
         .unwrap_or_default();
     for name in WATCHERS {
-        let _ = connection.request_name_with_flags(name, RequestNameFlags::DoNotQueue.into());
-        let owner = owner_of(connection, name)?;
+        let _ = connection
+            .request_name_with_flags(name, RequestNameFlags::DO_NOT_QUEUE)
+            .await;
+        let owner = owner_of(connection, name).await?;
         let replaced = known.get(name) != Some(&owner);
         if replaced {
             state.replace_external(name, HashSet::new());
@@ -167,21 +178,26 @@ fn setup_watchers(
         if owner == own {
             lock(&state.hosts).insert(own.clone());
         } else {
-            let proxy = Proxy::new(connection, owner.as_str(), WATCHER_PATH, name)?;
+            let proxy = Proxy::new(connection, owner.as_str(), WATCHER_PATH, name).await?;
             if replaced {
-                let _ = proxy.call::<_, _, ()>("RegisterStatusNotifierHost", &(host.as_str(),));
+                let _ = proxy
+                    .call::<_, _, ()>("RegisterStatusNotifierHost", &(host.as_str(),))
+                    .await;
             }
             // Even an unchanged owner may have registered or removed items since its last snapshot.
-            if let Ok(ids) = proxy.get_property::<Vec<String>>("RegisteredStatusNotifierItems") {
+            if let Ok(ids) = proxy
+                .get_property::<Vec<String>>("RegisteredStatusNotifierItems")
+                .await
+            {
                 let mut keys = HashSet::new();
                 for id in ids {
-                    if let Ok((item_owner, path)) = registration(connection, &id) {
+                    if let Ok((item_owner, path)) = registration(connection, &id).await {
                         let key = lock(&state.registry).register(item_owner, path, id);
                         state.schedule(key.clone());
                         keys.insert(key);
                     }
                 }
-                if owner_of(connection, name).ok().as_deref() == Some(owner.as_str()) {
+                if owner_of(connection, name).await.ok().as_deref() == Some(owner.as_str()) {
                     state.replace_external(name, keys);
                 }
             }
@@ -191,20 +207,20 @@ fn setup_watchers(
     Ok(())
 }
 
-fn signals(connection: Connection, state: Arc<State>, epoch: u64, iterator: MessageIterator) {
-    for message in iterator {
+async fn signals(connection: Connection, state: Arc<State>, epoch: u64, mut stream: MessageStream) {
+    while let Some(message) = stream.next().await {
         if state.epoch.load(Ordering::Acquire) != epoch {
             break;
         }
         let Ok(message) = message else {
             break;
         };
-        handle_signal(&connection, &state, &message);
+        handle_signal(&connection, &state, &message).await;
     }
     state.wake.notify_one();
 }
 
-fn handle_signal(connection: &Connection, state: &Arc<State>, message: &Message) {
+async fn handle_signal(connection: &Connection, state: &Arc<State>, message: &Message) {
     let header = message.header();
     let interface = header.interface().map(|i| i.as_str()).unwrap_or_default();
     let member = header.member().map(|m| m.as_str()).unwrap_or_default();
@@ -213,14 +229,15 @@ fn handle_signal(connection: &Connection, state: &Arc<State>, message: &Message)
             if name.starts_with(':') && !old.is_empty() && new.is_empty() {
                 let removed = state.remove_owner(&old);
                 for id in removed {
-                    super::watcher::emit_item_blocking(
+                    let _ = super::watcher::emit_item(
                         connection,
                         "StatusNotifierItemUnregistered",
                         &id,
-                    );
+                    )
+                    .await;
                 }
                 let ids = lock(&state.registry).ids();
-                super::watcher::emit_properties_blocking(connection, ids);
+                let _ = super::watcher::emit_properties(connection, ids).await;
             }
             if WATCHERS.contains(&name.as_str()) {
                 state.reconcile.store(true, Ordering::Release);
@@ -248,15 +265,19 @@ fn handle_signal(connection: &Connection, state: &Arc<State>, message: &Message)
     }
 }
 
-fn run_connected(connection: Connection, state: Arc<State>) -> zbus::Result<()> {
+fn run_connected(connection: &Connection, state: Arc<State>) -> zbus::Result<()> {
     let epoch = state.epoch.fetch_add(1, Ordering::AcqRel) + 1;
     *lock(&state.connection) = Some((epoch, connection.clone()));
-    let rule = MatchRule::builder().msg_type(Type::Signal).build();
+    let rule = MatchRule::builder().msg_type(Type::Signal).build()?;
     // Subscribe before acquiring names or enumerating foreign registries.
-    let iterator = MessageIterator::for_match_rule(rule, &connection, Some(512))?;
+    let stream = block_on(MessageStream::for_match_rule(
+        rule,
+        connection,
+        NonZeroUsize::new(512),
+    ))?;
     let listener_connection = connection.clone();
     let listener_state = state.clone();
-    thread::spawn(move || signals(listener_connection, listener_state, epoch, iterator));
+    thread::spawn(move || block_on(signals(listener_connection, listener_state, epoch, stream)));
     let (sender, receiver) = mpsc::sync_channel::<ItemKey>(64);
     let receiver = Arc::new(Mutex::new(receiver));
     for _ in 0..4 {
@@ -269,7 +290,7 @@ fn run_connected(connection: Connection, state: Arc<State>) -> zbus::Result<()> 
                     break;
                 };
                 if state.current(&key, epoch)
-                    && let Ok(properties) = super::item::read(&connection, &key)
+                    && let Ok(properties) = block_on(super::item::read(&connection, &key))
                     && state.current(&key, epoch)
                 {
                     let mut properties = properties;
@@ -296,7 +317,7 @@ fn run_connected(connection: Connection, state: Arc<State>) -> zbus::Result<()> 
         if state.reconcile.swap(false, Ordering::AcqRel)
             || last_watchers.elapsed() >= Duration::from_secs(1)
         {
-            setup_watchers(&connection, &state, &mut known)?;
+            block_on(setup_watchers(connection, &state, &mut known))?;
             if let Ok(outputs) = crate::mango::output_geometries() {
                 output_names = Some(outputs.iter().map(|o| o.name.clone()).collect::<Vec<_>>());
                 let scale = outputs.iter().map(|o| o.scale).fold(1.0_f32, f32::max);
@@ -358,12 +379,13 @@ pub(crate) fn run() {
     let mut delay = Duration::from_millis(250);
     let mut last_error = String::new();
     loop {
-        match open(None, STATE.clone()) {
+        match block_on(open(None, STATE.clone())) {
             Ok(connection) => {
                 delay = Duration::from_millis(250);
-                let _ = run_connected(connection, STATE.clone());
+                let _ = run_connected(&connection, STATE.clone());
                 STATE.epoch.fetch_add(1, Ordering::AcqRel);
                 *lock(&STATE.connection) = None;
+                let _ = block_on(connection.close());
                 lock(&STATE.registry).clear();
                 lock(&STATE.owned).clear();
                 lock(&STATE.external).clear();
@@ -390,7 +412,6 @@ pub(crate) mod tests {
     use super::*;
     use std::io::{BufRead, BufReader};
     use std::process::{Child, Command, Stdio};
-    use zbus::blocking::{Connection, Proxy, connection::Builder};
 
     pub(crate) struct TestBus {
         pub address: String,
@@ -413,11 +434,11 @@ pub(crate) mod tests {
                 child,
             }
         }
-        pub(crate) fn connect(&self) -> Connection {
+        pub(crate) async fn connect(&self) -> Connection {
             Builder::address(self.address.as_str())
-                .unwrap()
                 .method_timeout(Duration::from_secs(3))
                 .build()
+                .await
                 .unwrap()
         }
     }
@@ -431,73 +452,99 @@ pub(crate) mod tests {
     #[test]
     fn watcher_owns_or_hosts_without_replacement() {
         let bus = TestBus::new();
-        let first_state = Arc::new(State::default());
-        let first = open(Some(&bus.address), first_state.clone()).unwrap();
-        let mut first_names = HashMap::new();
-        setup_watchers(&first, &first_state, &mut first_names).unwrap();
-        let iterator = MessageIterator::for_match_rule(
-            MatchRule::builder().msg_type(Type::Signal).build(),
-            &first,
-            Some(128),
-        )
-        .unwrap();
-        let signal_connection = first.clone();
-        let signal_state = first_state.clone();
-        thread::spawn(move || signals(signal_connection, signal_state, 0, iterator));
-        let owner_before = owner_of(&first, WATCHERS[0]).unwrap();
-        assert_eq!(owner_before, first.unique_name().unwrap().to_string());
-        let second_state = Arc::new(State::default());
-        let second = open(Some(&bus.address), second_state.clone()).unwrap();
-        setup_watchers(&second, &second_state, &mut HashMap::new()).unwrap();
-        assert_eq!(owner_of(&second, WATCHERS[0]).unwrap(), owner_before);
-        assert_eq!(second.method_timeout(), Some(Duration::from_secs(3)));
-        let app = bus.connect();
-        app.request_name("org.kde.StatusNotifierItem.fixture")
+        let (receive, first_state, _first, _second) = block_on(async {
+            let first_state = Arc::new(State::default());
+            let first = open(Some(&bus.address), first_state.clone()).await.unwrap();
+            let mut first_names = HashMap::new();
+            setup_watchers(&first, &first_state, &mut first_names)
+                .await
+                .unwrap();
+            let stream = MessageStream::for_match_rule(
+                MatchRule::builder().msg_type(Type::Signal).build().unwrap(),
+                &first,
+                NonZeroUsize::new(128),
+            )
+            .await
             .unwrap();
-        for interface in WATCHERS {
-            let proxy = Proxy::new(&app, interface, WATCHER_PATH, interface).unwrap();
-            assert_eq!(proxy.get_property::<i32>("ProtocolVersion").unwrap(), 0);
-            assert!(
+            let signal_connection = first.clone();
+            let signal_state = first_state.clone();
+            thread::spawn(move || block_on(signals(signal_connection, signal_state, 0, stream)));
+            let owner_before = owner_of(&first, WATCHERS[0]).await.unwrap();
+            assert_eq!(owner_before, first.unique_name().unwrap().to_string());
+            let second_state = Arc::new(State::default());
+            let second = open(Some(&bus.address), second_state.clone())
+                .await
+                .unwrap();
+            setup_watchers(&second, &second_state, &mut HashMap::new())
+                .await
+                .unwrap();
+            assert_eq!(owner_of(&second, WATCHERS[0]).await.unwrap(), owner_before);
+            assert_eq!(second.method_timeout(), Some(Duration::from_secs(3)));
+            let app = bus.connect().await;
+            app.request_name("org.kde.StatusNotifierItem.fixture")
+                .await
+                .unwrap();
+            for interface in WATCHERS {
+                let proxy = Proxy::new(&app, interface, WATCHER_PATH, interface)
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    proxy.get_property::<i32>("ProtocolVersion").await.unwrap(),
+                    0
+                );
+                assert!(
+                    proxy
+                        .get_property::<bool>("IsStatusNotifierHostRegistered")
+                        .await
+                        .unwrap()
+                );
                 proxy
-                    .get_property::<bool>("IsStatusNotifierHostRegistered")
-                    .unwrap()
-            );
-            proxy
-                .call::<_, _, ()>(
-                    "RegisterStatusNotifierItem",
-                    &"org.kde.StatusNotifierItem.fixture",
-                )
+                    .call::<_, _, ()>(
+                        "RegisterStatusNotifierItem",
+                        &"org.kde.StatusNotifierItem.fixture",
+                    )
+                    .await
+                    .unwrap();
+                proxy
+                    .call::<_, _, ()>("RegisterStatusNotifierItem", &"/AnotherItem")
+                    .await
+                    .unwrap();
+                proxy
+                    .call::<_, _, ()>("RegisterStatusNotifierItem", &"/AnotherItem")
+                    .await
+                    .unwrap();
+                let ids = proxy
+                    .get_property::<Vec<String>>("RegisteredStatusNotifierItems")
+                    .await
+                    .unwrap();
+                assert_eq!(ids.len(), 2);
+                assert!(
+                    ids.iter()
+                        .any(|id| id == "org.kde.StatusNotifierItem.fixture/StatusNotifierItem")
+                );
+                assert!(ids.iter().any(|id| id.ends_with("/AnotherItem")));
+            }
+            let watcher = Proxy::new(&second, WATCHERS[0], WATCHER_PATH, WATCHERS[0])
+                .await
                 .unwrap();
-            proxy
-                .call::<_, _, ()>("RegisterStatusNotifierItem", &"/AnotherItem")
+            let unregistered = watcher
+                .receive_signal("StatusNotifierItemUnregistered")
+                .await
                 .unwrap();
-            proxy
-                .call::<_, _, ()>("RegisterStatusNotifierItem", &"/AnotherItem")
-                .unwrap();
-            let ids = proxy
-                .get_property::<Vec<String>>("RegisteredStatusNotifierItems")
-                .unwrap();
-            assert_eq!(ids.len(), 2);
-            assert!(
-                ids.iter()
-                    .any(|id| id == "org.kde.StatusNotifierItem.fixture/StatusNotifierItem")
-            );
-            assert!(ids.iter().any(|id| id.ends_with("/AnotherItem")));
-        }
-        let watcher = Proxy::new(&second, WATCHERS[0], WATCHER_PATH, WATCHERS[0]).unwrap();
-        let mut unregistered = watcher
-            .receive_signal("StatusNotifierItemUnregistered")
-            .unwrap();
-        let (send, receive) = mpsc::channel();
-        thread::spawn(move || {
-            let ids: Vec<String> = unregistered
-                .by_ref()
-                .take(2)
-                .map(|m| m.body().deserialize().unwrap())
-                .collect();
-            send.send(ids).unwrap();
+            let (send, receive) = mpsc::channel();
+            thread::spawn(move || {
+                block_on(async move {
+                    let ids: Vec<String> = unregistered
+                        .take(2)
+                        .map(|m| m.body().deserialize().unwrap())
+                        .collect()
+                        .await;
+                    send.send(ids).unwrap();
+                })
+            });
+            app.close().await.unwrap();
+            (receive, first_state, first, second)
         });
-        drop(app);
         let ids = receive.recv_timeout(Duration::from_secs(3)).unwrap();
         assert!(ids.contains(&"org.kde.StatusNotifierItem.fixture/StatusNotifierItem".into()));
         assert!(lock(&first_state.registry).ids().is_empty());

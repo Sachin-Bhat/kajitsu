@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
-use zbus::zvariant::{ObjectPath, OwnedValue, Value};
 use zbus::{Connection, fdo, message::Header};
+use zbus::{ObjectPath, OwnedVariant, Variant};
 
 use super::backend::{State, WATCHER_PATH, WATCHERS, lock};
 
@@ -49,23 +49,28 @@ async fn register(
         emit_item(connection, "StatusNotifierItemRegistered", &advertised).await?;
     }
     let ids = lock(&state.registry).ids();
+    emit_properties(connection, ids).await?;
+    Ok(())
+}
+
+pub(crate) async fn emit_properties(connection: &Connection, ids: Vec<String>) -> zbus::Result<()> {
+    let value = OwnedVariant::try_from(Variant::from(ids))?;
+    let changed = std::collections::HashMap::from([("RegisteredStatusNotifierItems", value)]);
     for interface in WATCHERS {
-        let value = OwnedValue::try_from(Value::from(ids.clone())).map_err(zbus::Error::from)?;
-        let changed = std::collections::HashMap::from([("RegisteredStatusNotifierItems", value)]);
         connection
             .emit_signal(
                 None::<&str>,
                 WATCHER_PATH,
                 "org.freedesktop.DBus.Properties",
                 "PropertiesChanged",
-                &(interface, changed, Vec::<String>::new()),
+                &(interface, &changed, Vec::<String>::new()),
             )
             .await?;
     }
     Ok(())
 }
 
-async fn emit_item(connection: &Connection, member: &str, id: &str) -> zbus::Result<()> {
+pub(crate) async fn emit_item(connection: &Connection, member: &str, id: &str) -> zbus::Result<()> {
     let emitter = zbus::object_server::SignalEmitter::new(connection, WATCHER_PATH)?;
     match member {
         "StatusNotifierItemRegistered" => {
@@ -79,28 +84,6 @@ async fn emit_item(connection: &Connection, member: &str, id: &str) -> zbus::Res
         _ => return Err(zbus::Error::Failure("Unknown watcher signal".into())),
     }
     Ok(())
-}
-
-pub(crate) fn emit_properties_blocking(connection: &zbus::blocking::Connection, ids: Vec<String>) {
-    for interface in WATCHERS {
-        if let Ok(value) = OwnedValue::try_from(Value::from(ids.clone())) {
-            let changed =
-                std::collections::HashMap::from([("RegisteredStatusNotifierItems", value)]);
-            let _ = connection.emit_signal(
-                None::<&str>,
-                WATCHER_PATH,
-                "org.freedesktop.DBus.Properties",
-                "PropertiesChanged",
-                &(interface, changed, Vec::<String>::new()),
-            );
-        }
-    }
-}
-
-pub(crate) fn emit_item_blocking(connection: &zbus::blocking::Connection, member: &str, id: &str) {
-    for interface in WATCHERS {
-        let _ = connection.emit_signal(None::<&str>, WATCHER_PATH, interface, member, &(id,));
-    }
 }
 
 macro_rules! watcher {

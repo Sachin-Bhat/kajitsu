@@ -20,6 +20,8 @@ pub struct Overlay {
 
     pub control_center: Panel,
 
+    pub audio_devices: bool,
+
     pub launcher: Panel,
 
     pub query: String,
@@ -79,6 +81,7 @@ impl Service for Overlay {
             action_fills,
             bar_hovered: false,
             control_center: Panel::new(),
+            audio_devices: false,
             launcher: Panel::new(),
             query: String::new(),
             selected: 0,
@@ -147,6 +150,9 @@ impl Overlay {
         overlay.launcher.hide();
         overlay.power_menu.hide();
         utility::close(&mut overlay);
+        if !overlay.control_center.shown {
+            overlay.audio_devices = false;
+        }
         overlay.control_center.toggle();
     }
 

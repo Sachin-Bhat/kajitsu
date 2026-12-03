@@ -3,6 +3,7 @@ use amane::{
 };
 
 use super::{pill, ring, timer};
+use crate::audio::Direction;
 use crate::clock::Clock;
 use crate::fonts;
 use crate::overlay::Overlay;
@@ -58,6 +59,8 @@ pub fn view(theme: &Theme, width: f32) -> Row {
 
 // the speaker and microphone rings, scroll over one to change its level, click to open the control center
 fn audio(theme: &Theme) -> Rectangle {
+    let output_limit = Direction::Output.limit();
+    let input_limit = Direction::Input.limit();
     let audio = Audio::read();
 
     let speaker_color = if audio.muted() {
@@ -72,8 +75,8 @@ fn audio(theme: &Theme) -> Rectangle {
         theme.accent
     };
 
-    let speaker_value = f32::from(audio.volume()) / 100.0;
-    let microphone_value = f32::from(audio.microphone_volume()) / 100.0;
+    let speaker_value = f32::from(audio.volume()) / f32::from(output_limit);
+    let microphone_value = f32::from(audio.microphone_volume()) / f32::from(input_limit);
 
     let speaker = Rectangle::new()
         .width(RING_SIZE)
@@ -167,20 +170,27 @@ fn clock(theme: &Theme) -> Row {
 }
 
 fn scroll_volume(scroll: Scroll) {
-    let volume = i32::from(Audio::read().volume());
-
-    Audio::set_volume(step(volume, scroll));
+    if let Some(change) = scroll_change(scroll) {
+        let volume = i32::from(Audio::read().volume());
+        Direction::Output.set_volume(step(volume, change, Direction::Output.limit()));
+    }
 }
 
 fn scroll_microphone(scroll: Scroll) {
-    let volume = i32::from(Audio::read().microphone_volume());
-
-    Audio::set_microphone_volume(step(volume, scroll));
+    if let Some(change) = scroll_change(scroll) {
+        let volume = i32::from(Audio::read().microphone_volume());
+        Direction::Input.set_volume(step(volume, change, Direction::Input.limit()));
+    }
 }
 
 // wheel up is a negative y, which turns the level up
-fn step(level: i32, scroll: Scroll) -> u8 {
-    let change = if scroll.y < 0.0 { STEP } else { -STEP };
+fn scroll_change(scroll: Scroll) -> Option<i32> {
+    if !scroll.y.is_finite() || scroll.y == 0.0 {
+        return None;
+    }
+    Some(if scroll.y < 0.0 { STEP } else { -STEP })
+}
 
-    (level + change).clamp(0, 100) as u8
+fn step(level: i32, change: i32, limit: u8) -> u8 {
+    (level + change).clamp(0, i32::from(limit)) as u8
 }

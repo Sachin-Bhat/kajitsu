@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use amane::Service;
 
 // every setting and the value it has until changed
-const DEFAULTS: [(&str, &str); 72] = [
+const DEFAULTS: [(&str, &str); 74] = [
     // appearance
     ("blur_strength", "1"),
     ("reduce_transparency", "false"),
@@ -35,6 +35,9 @@ const DEFAULTS: [(&str, &str); 72] = [
     ("bar_systray", "true"),
     ("clock_24_hour", "false"),
     ("clock_seconds", "false"),
+    // control center
+    ("audio_volume_boost", "false"),
+    ("audio_microphone_boost", "false"),
     // launcher
     ("launcher_width", "620"),
     ("launcher_rows", "9"),

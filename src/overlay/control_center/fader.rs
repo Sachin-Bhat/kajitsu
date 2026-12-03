@@ -18,6 +18,7 @@ const HANDLE: f32 = 22.0;
 pub struct Fader {
     pub icon: &'static str,
     pub level: u8,
+    pub limit: u8,
     pub muted: bool,
     pub set: fn(u8),
     pub toggle_mute: fn(),
@@ -74,7 +75,8 @@ pub fn view(fader: Fader, theme: &Theme, height: f32) -> Rectangle {
  * grows with the level; the handle rides its top
  */
 fn track(fader: &Fader, theme: &Theme, height: f32) -> Stack {
-    let value = f32::from(fader.level.min(100)) / 100.0;
+    let limit = f32::from(fader.limit);
+    let value = f32::from(fader.level.min(fader.limit)) / limit;
 
     let travel = height - HANDLE;
 
@@ -116,18 +118,30 @@ fn track(fader: &Fader, theme: &Theme, height: f32) -> Stack {
         .width(WIDTH)
         .height(height)
         .cursor(Pointer)
-        .on_drag(move |point| drag(point, travel, level, set));
+        .on_drag(move |point| drag(point, travel, level, limit, set));
 
-    Stack::new(children![background, filled, handle, area])
-        .width(WIDTH)
-        .height(height)
+    let mut layers = children![background, filled];
+    if fader.limit > crate::audio::NORMAL_LIMIT {
+        let normal = f32::from(crate::audio::NORMAL_LIMIT) / limit;
+        layers.push(Box::new(
+            Rectangle::new()
+                .width(TRACK_WIDTH - 6.0)
+                .height(2.0)
+                .radius(1.0)
+                .fill(theme.text)
+                .translate(track_x + 3.0, HANDLE / 2.0 + (1.0 - normal) * travel),
+        ));
+    }
+    layers.push(Box::new(handle));
+    layers.push(Box::new(area));
+    Stack::new(layers).width(WIDTH).height(height)
 }
 
 // the pointer's height on the track, measured from the handle's middle
-fn drag(point: Point, travel: f32, level: u8, set: fn(u8)) {
+fn drag(point: Point, travel: f32, level: u8, limit: f32, set: fn(u8)) {
     let along = 1.0 - (point.y - HANDLE / 2.0) / travel;
 
-    let wanted = (along.clamp(0.0, 1.0) * 100.0).round() as u8;
+    let wanted = (along.clamp(0.0, 1.0) * limit).round() as u8;
 
     // every move reports, but the sound server only needs a call when the number changes
     if wanted == level {

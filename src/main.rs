@@ -1,3 +1,4 @@
+mod audio;
 mod bar;
 mod cli;
 mod clock;

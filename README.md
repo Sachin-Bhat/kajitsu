@@ -47,6 +47,14 @@ The conversion uses native Mango workspace support from my local amane checkout.
 - Built-in settings window
 - Optional theme integrations for WezTerm, bottom, GTK, tmux, Vesktop, Spotify, and cava
 
+### Control Center audio
+
+Open **Audio devices** in the Control Center to choose the system output and
+microphone. The lists follow the audio server as devices connect and disconnect.
+**Playback boost** and **Mic boost** independently raise their slider and bar scroll
+limits from 100% to 150%. Turning either boost off lowers that device to 100% if
+it is currently above 100%. Both boosts are off by default.
+
 ### Layout switcher
 
 Each monitor's bar shows its current Mango layout beside the workspace strip.
@@ -113,7 +121,7 @@ To make the IPC and Mango binding examples available in `PATH`:
 install -Dm755 target/release/kajitsu ~/.local/bin/kajitsu
 ```
 
-The tracked manifest uses `amane = { path = "../amane" }`. Use the [`kajitsu-compat` branch](https://github.com/Sachin-Bhat/amane/tree/kajitsu-compat) in the sibling checkout. The tested revision is [552e166](https://github.com/Sachin-Bhat/amane/commit/552e166) and includes owned tray images, Mango workspace recovery and global-client occupancy, terminal app metadata, and desktop lifecycle fixes. Cargo.lock locks external dependencies, while local amane changes are used on the next build. See [validation](docs/mango-validation.md) for the remaining desktop checks.
+The tracked manifest uses `amane = { path = "../amane" }`. Use the [`kajitsu-audio-devices` branch](https://github.com/Sachin-Bhat/amane/tree/kajitsu-audio-devices) in the sibling checkout. The tested revision [f2f5a29](https://github.com/Sachin-Bhat/amane/commit/f2f5a29d43bcc0743d16cc3c033c6c69a51c9b01) adds audio device selection and boosted gain to the `kajitsu-compat` branch, which provides owned tray images, Mango workspace recovery and global-client occupancy, terminal app metadata, and desktop lifecycle fixes. Cargo.lock locks external dependencies, while local amane changes are used on the next build. See [validation](docs/mango-validation.md) for the remaining desktop checks.
 
 Use native Cargo commands here. The amane CLI's compile/dev workflow generates a different manifest and embedded library snapshot. No amane CLI is required to launch Kajitsu or send IPC.
 

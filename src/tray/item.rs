@@ -1,8 +1,8 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-use zbus::blocking::{Connection, Proxy};
-use zbus::zvariant::{ObjectPath, OwnedValue};
+use zbus::{Connection, Proxy};
+use zbus::{ObjectPath, OwnedVariant};
 
 use super::model::{
     IconSources, IconSpec, ItemKey, ItemProperties, ItemStatus, RawPixmap, TooltipText,
@@ -13,16 +13,20 @@ pub(crate) const INTERFACES: [&str; 2] = [
     "org.freedesktop.StatusNotifierItem",
 ];
 
-pub(crate) fn read(connection: &Connection, key: &ItemKey) -> zbus::Result<ItemProperties> {
+pub(crate) async fn read(connection: &Connection, key: &ItemKey) -> zbus::Result<ItemProperties> {
     let proxy = Proxy::new(
         connection,
         key.owner.as_str(),
         key.path.as_str(),
         "org.freedesktop.DBus.Properties",
-    )?;
+    )
+    .await?;
     let mut last = None;
     for interface in INTERFACES {
-        match proxy.call::<_, _, HashMap<String, OwnedValue>>("GetAll", &(interface,)) {
+        match proxy
+            .call::<_, _, HashMap<String, OwnedVariant>>("GetAll", &(interface,))
+            .await
+        {
             Ok(values) => return Ok(decode(values)),
             Err(error) => last = Some(error),
         }
@@ -30,7 +34,7 @@ pub(crate) fn read(connection: &Connection, key: &ItemKey) -> zbus::Result<ItemP
     Err(last.unwrap_or_else(|| zbus::Error::Failure("Tray item has no supported interface".into())))
 }
 
-fn text(values: &HashMap<String, OwnedValue>, key: &str) -> String {
+fn text(values: &HashMap<String, OwnedVariant>, key: &str) -> String {
     values
         .get(key)
         .and_then(|value| <&str>::try_from(value).ok())
@@ -38,7 +42,7 @@ fn text(values: &HashMap<String, OwnedValue>, key: &str) -> String {
         .into()
 }
 
-fn pixmaps(values: &HashMap<String, OwnedValue>, key: &str) -> Vec<RawPixmap> {
+fn pixmaps(values: &HashMap<String, OwnedVariant>, key: &str) -> Vec<RawPixmap> {
     values
         .get(key)
         .and_then(|value| value.try_clone().ok())
@@ -46,7 +50,7 @@ fn pixmaps(values: &HashMap<String, OwnedValue>, key: &str) -> Vec<RawPixmap> {
         .unwrap_or_default()
 }
 
-pub(crate) fn decode(values: HashMap<String, OwnedValue>) -> ItemProperties {
+pub(crate) fn decode(values: HashMap<String, OwnedVariant>) -> ItemProperties {
     let id = text(&values, "Id");
     let title = text(&values, "Title");
     let status = match text(&values, "Status").as_str() {
@@ -168,7 +172,7 @@ pub(crate) fn plain_text(input: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use zbus::zvariant::{ObjectPath, Str};
+    use zbus::{ObjectPath, Str};
 
     #[test]
     fn tooltips_strip_markup_and_decode_entities_without_loading_content() {
@@ -184,21 +188,21 @@ mod tests {
     #[test]
     fn typed_properties_handle_missing_tooltips_and_invalid_status() {
         let mut values = HashMap::new();
-        values.insert("Id".into(), OwnedValue::from(Str::from("mail")));
-        values.insert("Title".into(), OwnedValue::from(Str::from("Mail")));
+        values.insert("Id".into(), OwnedVariant::from(Str::from("mail")));
+        values.insert("Title".into(), OwnedVariant::from(Str::from("Mail")));
         values.insert(
             "Status".into(),
-            OwnedValue::from(Str::from("NeedsAttention")),
+            OwnedVariant::from(Str::from("NeedsAttention")),
         );
         values.insert(
             "Menu".into(),
-            OwnedValue::from(ObjectPath::try_from("/").unwrap()),
+            OwnedVariant::from(ObjectPath::try_from("/").unwrap()),
         );
         let properties = decode(values);
         assert_eq!(properties.status, ItemStatus::NeedsAttention);
         assert_eq!(properties.tooltip.title, "Mail");
         assert!(properties.menu.is_none());
-        let values = HashMap::from([("Status".into(), OwnedValue::from(Str::from("unknown")))]);
+        let values = HashMap::from([("Status".into(), OwnedVariant::from(Str::from("unknown")))]);
         assert_eq!(decode(values).status, ItemStatus::Passive);
     }
 }

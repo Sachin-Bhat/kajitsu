@@ -13,10 +13,7 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
-use zbus::{
-    blocking::{Connection, Proxy},
-    zvariant::OwnedObjectPath,
-};
+use zbus::{Connection, OwnedObjectPath, Proxy};
 
 type Pixels = Vec<(i32, i32, Vec<u8>)>;
 pub(crate) type Log = Arc<Mutex<File>>;
@@ -150,17 +147,19 @@ impl Item {
     }
 }
 
-fn register(connection: &Connection, advertised: &str) -> zbus::Result<()> {
+async fn register(connection: &Connection, advertised: &str) -> zbus::Result<()> {
     for interface in [
         "org.kde.StatusNotifierWatcher",
         "org.freedesktop.StatusNotifierWatcher",
     ] {
-        Proxy::new(connection, interface, "/StatusNotifierWatcher", interface)?
-            .call::<_, _, ()>("RegisterStatusNotifierItem", &advertised)?;
+        Proxy::new(connection, interface, "/StatusNotifierWatcher", interface)
+            .await?
+            .call::<_, _, ()>("RegisterStatusNotifierItem", &advertised)
+            .await?;
     }
     Ok(())
 }
-fn add(
+async fn add(
     connection: &Connection,
     states: &mut HashMap<String, (String, Arc<Mutex<State>>)>,
     id: &str,
@@ -192,26 +191,32 @@ fn add(
         .into(),
         ..Default::default()
     }));
-    connection.object_server().at(
-        path.as_str(),
-        Item {
-            id: id.into(),
-            menu: menu_path.clone(),
-            icon: icon.into(),
-            state: state.clone(),
-            log: log.clone(),
-        },
-    )?;
-    if menu_path != "/" {
-        connection.object_server().at(
-            menu_path.as_str(),
-            menu::Menu {
+    connection
+        .object_server()
+        .at(
+            path.as_str(),
+            Item {
                 id: id.into(),
+                menu: menu_path.clone(),
                 icon: icon.into(),
                 state: state.clone(),
                 log: log.clone(),
             },
-        )?;
+        )
+        .await?;
+    if menu_path != "/" {
+        connection
+            .object_server()
+            .at(
+                menu_path.as_str(),
+                menu::Menu {
+                    id: id.into(),
+                    icon: icon.into(),
+                    state: state.clone(),
+                    log: log.clone(),
+                },
+            )
+            .await?;
     }
     register(
         connection,
@@ -220,8 +225,9 @@ fn add(
         } else {
             &path
         },
-    )?;
-    register(connection, &path)?;
+    )
+    .await?;
+    register(connection, &path).await?;
     record(log, id, "Registered", json!([path]), 0);
     states.insert(id.into(), (path, state));
     Ok(())
@@ -235,9 +241,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let log_path = PathBuf::from(option("--log").ok_or("--log is required")?);
     let log = Arc::new(Mutex::new(File::create(&log_path)?));
-    let connection = zbus::blocking::connection::Builder::session()?
-        .method_timeout(Duration::from_secs(3))
-        .build()?;
+    let connection = zbus::block_on(
+        zbus::connection::Builder::session()
+            .method_timeout(Duration::from_secs(3))
+            .build(),
+    )?;
     if option("--mode").as_deref() == Some("watcher") {
         return watcher::run(connection, log);
     }
@@ -246,11 +254,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         &icon,
         "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\"><rect width=\"24\" height=\"24\" fill=\"#73a9f5\"/><circle cx=\"12\" cy=\"12\" r=\"7\" fill=\"#274272\"/></svg>",
     )?;
-    connection.request_name("org.kde.StatusNotifierItem.kajitsuFixture")?;
     let mut states = HashMap::new();
-    for id in ["named", "raw", "menu", "attention"] {
-        add(&connection, &mut states, id, &icon.to_string_lossy(), &log)?;
-    }
+    zbus::block_on(async {
+        connection
+            .request_name("org.kde.StatusNotifierItem.kajitsuFixture")
+            .await?;
+        for id in ["named", "raw", "menu", "attention"] {
+            add(&connection, &mut states, id, &icon.to_string_lossy(), &log).await?;
+        }
+        Ok::<_, Box<dyn std::error::Error>>(())
+    })?;
     record(
         &log,
         "fixture",
@@ -266,7 +279,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         let id = command["id"].as_str().unwrap_or("named").to_string();
         if op == "add" {
-            add(&connection, &mut states, &id, &icon.to_string_lossy(), &log)?;
+            zbus::block_on(add(
+                &connection,
+                &mut states,
+                &id,
+                &icon.to_string_lossy(),
+                &log,
+            ))?;
             continue;
         }
         let Some((path, state)) = states.get(&id) else {
@@ -289,37 +308,46 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         let generation = s.generation;
         drop(s);
-        if matches!(
-            op.as_str(),
-            "menu_update" | "menu_bad" | "long_menu" | "long_submenu"
-        ) {
-            let menu_path = format!("/Menus/{id}");
-            connection.emit_signal(
-                None::<&str>,
-                menu_path.as_str(),
-                "com.canonical.dbusmenu",
-                "LayoutUpdated",
-                &(generation + 1, 0_i32),
-            )?;
-            connection.emit_signal(
-                None::<&str>,
-                menu_path.as_str(),
-                "com.canonical.dbusmenu",
-                "ItemsPropertiesUpdated",
-                &(
-                    Vec::<(i32, HashMap<String, zbus::zvariant::OwnedValue>)>::new(),
-                    Vec::<(i32, Vec<String>)>::new(),
-                ),
-            )?;
-        } else {
-            connection.emit_signal(
-                None::<&str>,
-                path.as_str(),
-                "org.kde.StatusNotifierItem",
-                "NewIcon",
-                &(),
-            )?;
-        }
+        zbus::block_on(async {
+            if matches!(
+                op.as_str(),
+                "menu_update" | "menu_bad" | "long_menu" | "long_submenu"
+            ) {
+                let menu_path = format!("/Menus/{id}");
+                connection
+                    .emit_signal(
+                        None::<&str>,
+                        menu_path.as_str(),
+                        "com.canonical.dbusmenu",
+                        "LayoutUpdated",
+                        &(generation + 1, 0_i32),
+                    )
+                    .await?;
+                connection
+                    .emit_signal(
+                        None::<&str>,
+                        menu_path.as_str(),
+                        "com.canonical.dbusmenu",
+                        "ItemsPropertiesUpdated",
+                        &(
+                            Vec::<(i32, HashMap<String, zbus::OwnedVariant>)>::new(),
+                            Vec::<(i32, Vec<String>)>::new(),
+                        ),
+                    )
+                    .await?;
+            } else {
+                connection
+                    .emit_signal(
+                        None::<&str>,
+                        path.as_str(),
+                        "org.kde.StatusNotifierItem",
+                        "NewIcon",
+                        &(),
+                    )
+                    .await?;
+            }
+            Ok::<_, zbus::Error>(())
+        })?;
         record(&log, &id, "Control", command, generation);
     }
     Ok(())

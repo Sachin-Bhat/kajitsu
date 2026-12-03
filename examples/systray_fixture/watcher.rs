@@ -64,18 +64,25 @@ impl Watcher {
     ) -> zbus::Result<()>;
 }
 pub(crate) fn run(
-    connection: zbus::blocking::Connection,
+    connection: zbus::Connection,
     log: Log,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    connection.object_server().at(
-        "/StatusNotifierWatcher",
-        Watcher {
-            items: Arc::new(Mutex::new(Vec::new())),
-            log: log.clone(),
-        },
-    )?;
-    // The alternate name points at the KDE interface, as deployed watchers commonly do.
-    connection.request_name("org.kde.StatusNotifierWatcher")?;
+    zbus::block_on(async {
+        connection
+            .object_server()
+            .at(
+                "/StatusNotifierWatcher",
+                Watcher {
+                    items: Arc::new(Mutex::new(Vec::new())),
+                    log: log.clone(),
+                },
+            )
+            .await?;
+        // The alternate name points at the KDE interface, as deployed watchers commonly do.
+        connection
+            .request_name("org.kde.StatusNotifierWatcher")
+            .await
+    })?;
     record(&log, "watcher", "Ready", json!([]), 0);
     for line in std::io::stdin().lock().lines() {
         if serde_json::from_str::<serde_json::Value>(&line?)?["op"] == "quit" {

@@ -7,23 +7,22 @@ use crate::tray::{
 use amane::Service;
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
-use zbus::blocking::{Connection, Proxy};
-use zbus::zvariant::Value;
+use zbus::{Connection, Proxy, Variant, block_on};
 
 const INTERFACE: &str = "com.canonical.dbusmenu";
 static PENDING: LazyLock<Mutex<HashMap<(u64, i32), bool>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-fn fetch(
+async fn fetch(
     connection: &Connection,
     key: &ItemKey,
     path: &str,
     parent: i32,
     notify: bool,
 ) -> zbus::Result<MenuTree> {
-    let proxy = Proxy::new(connection, key.owner.as_str(), path, INTERFACE)?;
+    let proxy = Proxy::new(connection, key.owner.as_str(), path, INTERFACE).await?;
     if notify {
-        match proxy.call::<_, _, bool>("AboutToShow", &parent) {
+        match proxy.call::<_, _, bool>("AboutToShow", &parent).await {
             Err(zbus::Error::MethodError(ref name, _, _))
                 if name.as_str() == "org.freedesktop.DBus.Error.UnknownMethod" => {}
             result => {
@@ -42,8 +41,9 @@ fn fetch(
         "toggle-state",
         "children-display",
     ];
-    let (revision, raw): (u32, RawMenuNode) =
-        proxy.call("GetLayout", &(parent, 1_i32, properties.as_slice()))?;
+    let (revision, raw): (u32, RawMenuNode) = proxy
+        .call("GetLayout", &(parent, 1_i32, properties.as_slice()))
+        .await?;
     if raw.0 != parent {
         return Err(zbus::Error::Failure(
             "Menu returned a different parent".into(),
@@ -52,15 +52,20 @@ fn fetch(
     super::decode_layout(revision, raw)
         .map_err(|e| zbus::Error::Failure(format!("Invalid tray menu: {e:?}")))
 }
-fn send_event(
+async fn send_event(
     connection: &Connection,
     key: &ItemKey,
     path: &str,
     row_id: i32,
     timestamp: u32,
 ) -> zbus::Result<()> {
-    Proxy::new(connection, key.owner.as_str(), path, INTERFACE)?
-        .call("Event", &(row_id, "clicked", Value::from(0_i32), timestamp))
+    Proxy::new(connection, key.owner.as_str(), path, INTERFACE)
+        .await?
+        .call(
+            "Event",
+            &(row_id, "clicked", Variant::from(0_i32), timestamp),
+        )
+        .await
 }
 fn matches(request: u64, key: &ItemKey, path: &str) -> bool {
     TrayUi::read()
@@ -86,7 +91,7 @@ fn request_layout(key: ItemKey, path: String, request: u64, parent: i32, notify:
             if !backend::is_current(&key, epoch) || !matches(request, &key, &path) {
                 return None;
             }
-            let tree = fetch(&connection, &key, &path, parent, notify).ok()?;
+            let tree = block_on(fetch(&connection, &key, &path, parent, notify)).ok()?;
             if !backend::is_current(&key, epoch) || !matches(request, &key, &path) {
                 return None;
             }
@@ -149,13 +154,13 @@ pub(crate) fn activate(request: u64, row_id: i32, timestamp_ms: u32) {
         {
             return;
         }
-        let _ = send_event(
+        let _ = block_on(send_event(
             &connection,
             &menu.key,
             &menu.menu_path,
             row_id,
             timestamp_ms,
-        );
+        ));
         ui::close_request(request);
     }));
 }
@@ -182,7 +187,7 @@ mod tests {
             self.calls.lock().unwrap().push("GetLayout".into());
             (1, node(parent, "", vec![node(1, "_Open", vec![])]))
         }
-        fn event(&self, id: i32, event: &str, _data: zbus::zvariant::Value<'_>, _timestamp: u32) {
+        fn event(&self, id: i32, event: &str, _data: zbus::Variant<'_>, _timestamp: u32) {
             assert_eq!((id, event), (1, "clicked"));
             self.calls.lock().unwrap().push("Event".into());
         }
@@ -191,30 +196,31 @@ mod tests {
     #[test]
     fn about_to_show_precedes_layout_and_event() {
         let bus = TestBus::new();
-        let calls = Arc::new(Mutex::new(Vec::new()));
-        let server = zbus::blocking::connection::Builder::address(bus.address.as_str())
-            .unwrap()
-            .serve_at(
-                "/Menu",
-                Fixture {
-                    calls: calls.clone(),
-                },
-            )
-            .unwrap()
-            .build()
-            .unwrap();
-        let connection = bus.connect();
-        let key = ItemKey {
-            owner: server.unique_name().unwrap().to_string(),
-            path: "/Item".into(),
-            generation: 1,
-        };
-        let tree = fetch(&connection, &key, "/Menu", 0, true).unwrap();
-        assert_eq!(tree.nodes[&1].label, "Open");
-        send_event(&connection, &key, "/Menu", 1, 0).unwrap();
-        assert_eq!(
-            &*calls.lock().unwrap(),
-            &["AboutToShow", "GetLayout", "Event"]
-        );
+        block_on(async {
+            let calls = Arc::new(Mutex::new(Vec::new()));
+            let server = zbus::connection::Builder::address(bus.address.as_str())
+                .serve_at(
+                    "/Menu",
+                    Fixture {
+                        calls: calls.clone(),
+                    },
+                )
+                .build()
+                .await
+                .unwrap();
+            let connection = bus.connect().await;
+            let key = ItemKey {
+                owner: server.unique_name().unwrap().to_string(),
+                path: "/Item".into(),
+                generation: 1,
+            };
+            let tree = fetch(&connection, &key, "/Menu", 0, true).await.unwrap();
+            assert_eq!(tree.nodes[&1].label, "Open");
+            send_event(&connection, &key, "/Menu", 1, 0).await.unwrap();
+            assert_eq!(
+                &*calls.lock().unwrap(),
+                &["AboutToShow", "GetLayout", "Event"]
+            );
+        });
     }
 }

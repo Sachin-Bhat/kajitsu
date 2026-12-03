@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{LazyLock, Mutex, mpsc};
 use std::thread;
 
-use zbus::blocking::{Connection, Proxy};
+use zbus::{Connection, Proxy, block_on};
 
 use super::backend::{self, lock};
 use super::model::{ItemKey, SlotAnchor};
@@ -59,9 +59,14 @@ pub(crate) fn submit(item: ItemKey, action: ItemAction, anchor: SlotAnchor) -> b
         let Ok(outputs) = crate::mango::output_geometries() else {
             return;
         };
-        let _ = execute(&connection, &item, action, &anchor, &outputs, || {
-            backend::is_current(&item, epoch)
-        });
+        let _ = block_on(execute(
+            &connection,
+            &item,
+            action,
+            &anchor,
+            &outputs,
+            || backend::is_current(&item, epoch),
+        ));
     }))
 }
 
@@ -82,7 +87,7 @@ fn coordinates(outputs: &[OutputGeometry], anchor: &SlotAnchor) -> Option<(i32, 
     Some((x.round() as i32, y.round() as i32))
 }
 
-fn execute(
+async fn execute(
     connection: &Connection,
     key: &ItemKey,
     action: ItemAction,
@@ -97,21 +102,28 @@ fn execute(
         if !current() {
             return Ok(());
         }
-        let proxy = Proxy::new(connection, key.owner.as_str(), key.path.as_str(), interface)?;
+        let proxy =
+            Proxy::new(connection, key.owner.as_str(), key.path.as_str(), interface).await?;
         let result = match action {
-            ItemAction::Activate => proxy.call::<_, _, ()>("Activate", &(x, y)),
-            ItemAction::ContextMenu => proxy.call::<_, _, ()>("ContextMenu", &(x, y)),
-            ItemAction::SecondaryActivate => proxy.call::<_, _, ()>("SecondaryActivate", &(x, y)),
-            ItemAction::Scroll { delta, axis } => proxy.call::<_, _, ()>(
-                "Scroll",
-                &(
-                    delta,
-                    match axis {
-                        ScrollAxis::Horizontal => "horizontal",
-                        ScrollAxis::Vertical => "vertical",
-                    },
-                ),
-            ),
+            ItemAction::Activate => proxy.call::<_, _, ()>("Activate", &(x, y)).await,
+            ItemAction::ContextMenu => proxy.call::<_, _, ()>("ContextMenu", &(x, y)).await,
+            ItemAction::SecondaryActivate => {
+                proxy.call::<_, _, ()>("SecondaryActivate", &(x, y)).await
+            }
+            ItemAction::Scroll { delta, axis } => {
+                proxy
+                    .call::<_, _, ()>(
+                        "Scroll",
+                        &(
+                            delta,
+                            match axis {
+                                ScrollAxis::Horizontal => "horizontal",
+                                ScrollAxis::Vertical => "vertical",
+                            },
+                        ),
+                    )
+                    .await
+            }
         };
         match result {
             Err(zbus::Error::MethodError(ref name, _, _))
@@ -208,74 +220,80 @@ mod tests {
     #[test]
     fn item_calls_use_captured_output_and_generation() {
         let bus = TestBus::new();
-        let calls = Arc::new(Mutex::new(Vec::new()));
-        let server = zbus::blocking::connection::Builder::address(bus.address.as_str())
-            .unwrap()
-            .serve_at(
-                "/Item",
-                Fixture {
-                    calls: calls.clone(),
-                },
+        block_on(async {
+            let calls = Arc::new(Mutex::new(Vec::new()));
+            let server = zbus::connection::Builder::address(bus.address.as_str())
+                .serve_at(
+                    "/Item",
+                    Fixture {
+                        calls: calls.clone(),
+                    },
+                )
+                .build()
+                .await
+                .unwrap();
+            let client = bus.connect().await;
+            let key = ItemKey {
+                owner: server.unique_name().unwrap().to_string(),
+                path: "/Item".into(),
+                generation: 1,
+            };
+            let anchor = SlotAnchor {
+                output: "right".into(),
+                x: 10.0,
+                y: 7.0,
+                width: 26.0,
+                height: 26.0,
+            };
+            let outputs = [OutputGeometry {
+                name: "right".into(),
+                x: 1920,
+                y: -20,
+                width: 1920,
+                height: 1080,
+                scale: 1.25,
+            }];
+            execute(
+                &client,
+                &key,
+                ItemAction::Activate,
+                &anchor,
+                &outputs,
+                || true,
             )
-            .unwrap()
-            .build()
+            .await
             .unwrap();
-        let client = bus.connect();
-        let key = ItemKey {
-            owner: server.unique_name().unwrap().to_string(),
-            path: "/Item".into(),
-            generation: 1,
-        };
-        let anchor = SlotAnchor {
-            output: "right".into(),
-            x: 10.0,
-            y: 7.0,
-            width: 26.0,
-            height: 26.0,
-        };
-        let outputs = [OutputGeometry {
-            name: "right".into(),
-            x: 1920,
-            y: -20,
-            width: 1920,
-            height: 1080,
-            scale: 1.25,
-        }];
-        execute(
-            &client,
-            &key,
-            ItemAction::Activate,
-            &anchor,
-            &outputs,
-            || true,
-        )
-        .unwrap();
-        execute(
-            &client,
-            &key,
-            ItemAction::SecondaryActivate,
-            &anchor,
-            &outputs,
-            || true,
-        )
-        .unwrap();
-        execute(&client, &key, ItemAction::Activate, &anchor, &[], || true).unwrap();
-        execute(
-            &client,
-            &key,
-            ItemAction::Activate,
-            &anchor,
-            &outputs,
-            || false,
-        )
-        .unwrap();
-        assert_eq!(
-            &*calls.lock().unwrap(),
-            &[
-                ("Activate".into(), 1943, 0),
-                ("SecondaryActivate".into(), 1943, 0)
-            ]
-        );
+            execute(
+                &client,
+                &key,
+                ItemAction::SecondaryActivate,
+                &anchor,
+                &outputs,
+                || true,
+            )
+            .await
+            .unwrap();
+            execute(&client, &key, ItemAction::Activate, &anchor, &[], || true)
+                .await
+                .unwrap();
+            execute(
+                &client,
+                &key,
+                ItemAction::Activate,
+                &anchor,
+                &outputs,
+                || false,
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                &*calls.lock().unwrap(),
+                &[
+                    ("Activate".into(), 1943, 0),
+                    ("SecondaryActivate".into(), 1943, 0)
+                ]
+            );
+        });
     }
 
     #[test]

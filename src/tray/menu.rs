@@ -2,9 +2,9 @@ pub(crate) mod client;
 
 use super::model::{IconSources, IconSpec, ItemIcon};
 use std::collections::{BTreeMap, HashMap};
-use zbus::zvariant::OwnedValue;
+use zbus::OwnedVariant;
 
-pub(crate) type RawMenuNode = (i32, HashMap<String, OwnedValue>, Vec<OwnedValue>);
+pub(crate) type RawMenuNode = (i32, HashMap<String, OwnedVariant>, Vec<OwnedVariant>);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum MenuKind {
@@ -153,16 +153,16 @@ fn decode(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use zbus::zvariant::{OwnedValue, Str, Value};
+    use zbus::{OwnedVariant, Str, Variant};
 
     pub(crate) fn node(id: i32, label: &str, children: Vec<RawMenuNode>) -> RawMenuNode {
-        let properties = HashMap::from([("label".into(), OwnedValue::from(Str::from(label)))]);
+        let properties = HashMap::from([("label".into(), OwnedVariant::from(Str::from(label)))]);
         (
             id,
             properties,
             children
                 .into_iter()
-                .map(|child| OwnedValue::try_from(Value::from(child)).unwrap())
+                .map(|child| OwnedVariant::try_from(Variant::from(child)).unwrap())
                 .collect(),
         )
     }
@@ -193,15 +193,15 @@ pub(crate) mod tests {
             )
             .is_err()
         );
-        assert!(decode_layout(1, (0, HashMap::new(), vec![OwnedValue::from(7_i32)])).is_err());
+        assert!(decode_layout(1, (0, HashMap::new(), vec![OwnedVariant::from(7_i32)])).is_err());
         let mut check = node(1, "_Checked", vec![]);
         check.1.insert(
             "toggle-type".into(),
-            OwnedValue::from(Str::from("checkmark")),
+            OwnedVariant::from(Str::from("checkmark")),
         );
         check
             .1
-            .insert("toggle-state".into(), OwnedValue::from(1_i32));
+            .insert("toggle-state".into(), OwnedVariant::from(1_i32));
         let tree = decode_layout(7, node(0, "", vec![check])).unwrap();
         assert_eq!(tree.nodes[&1].kind, MenuKind::Check { state: 1 });
         assert_eq!(tree.nodes[&1].label, "Checked");
